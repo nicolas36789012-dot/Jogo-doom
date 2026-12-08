@@ -1,0 +1,259 @@
+const $=id=>document.getElementById(id);
+const V=(x,y,z)=>new THREE.Vector3(x,y,z);
+
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x87ceeb);
+scene.fog=new THREE.Fog(0xb8dff8,24,95);
+const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,0.05,200);
+camera.position.set(0,1.6,0);camera.lookAt(0,2.2,-8);
+scene.add(camera);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+addEventListener("resize",()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+
+// Iluminação diurna
+scene.add(new THREE.HemisphereLight(0xdff2ff,0x7d8a96,1.25));
+const sun=new THREE.DirectionalLight(0xfff5e0,1.5);sun.position.set(12,24,14);scene.add(sun);
+const glow=new THREE.PointLight(0x3dff7a,1.2,10);glow.position.set(0,3,-6.5);scene.add(glow);
+
+// Cenário diurno: telhado + prédios ao redor
+const roofMat=new THREE.MeshStandardMaterial({color:0x6e7582,roughness:.85});
+const roof=new THREE.Mesh(new THREE.BoxGeometry(8,6,6),roofMat);roof.position.set(0,-3,0);scene.add(roof);
+const roofs=[{x:-10,y:0},{x:0,y:1.5},{x:10,y:0}];
+roofs.forEach(r=>{const h=r.y+8,m=new THREE.Mesh(new THREE.BoxGeometry(7,h,7),roofMat);m.position.set(r.x,r.y-h/2,-12);scene.add(m)});
+const wc=document.createElement("canvas");wc.width=64;wc.height=64;
+{const g=wc.getContext("2d");g.fillStyle="#8a96a3";g.fillRect(0,0,64,64);
+for(let y=4;y<64;y+=16)for(let x=4;x<64;x+=16){g.fillStyle=Math.random()<.5?"#b9e2ff":"#58708a";g.fillRect(x,y,8,10)}}
+const wtex=new THREE.CanvasTexture(wc);wtex.wrapS=wtex.wrapT=THREE.RepeatWrapping;
+for(let i=0;i<46;i++){
+  const w=4+Math.random()*6,d=4+Math.random()*6,h=10+Math.random()*40,a=Math.random()*Math.PI*2,r=22+Math.random()*28;
+  const t=wtex.clone();t.needsUpdate=true;t.repeat.set(w/3,h/3);
+  const b=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshStandardMaterial({map:t,roughness:.75}));
+  b.position.set(Math.cos(a)*r,h/2-6,Math.sin(a)*r-5);scene.add(b);
+}
+
+// Doom e controle do esqueleto (animação de caminhada a partir da T-pose)
+const doom=new THREE.Group();doom.position.set(0,1.5,-12);scene.add(doom);
+const D={roof:1,state:"walk",jt:0,from:V(0,0,0),to:1,dir:1,ox:0,walkT:5};
+const roofTop=i=>V(roofs[i].x,roofs[i].y,-12);
+const DOOM_ROT=0;
+const doomMats=[],bones={},baseRot={},basePos={};
+let model=null;
+
+function poseBone(name,rx,ry,rz,dy=0){
+  const b=bones[name];if(!b)return;
+  const q=new THREE.Quaternion().setFromEuler(new THREE.Euler(rx,ry,rz,"XYZ"));
+  b.quaternion.copy(baseRot[name]).multiply(q);
+  if(dy!==0)b.position.y=basePos[name].y+dy;
+}
+
+{
+  const bin=atob(GLB),u=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
+  new THREE.GLTFLoader().parse(u.buffer,"",g=>{
+    const m=g.scene;
+    const b=new THREE.Box3().setFromObject(m);
+    m.scale.setScalar(3.2/(b.max.y-b.min.y));
+    m.updateMatrixWorld(true);
+    const b2=new THREE.Box3().setFromObject(m),c=b2.getCenter(V(0,0,0));
+    m.position.set(-c.x,-b2.min.y,-c.z);
+    m.rotation.y=DOOM_ROT;
+    m.traverse(o=>{
+      if(o.name.startsWith("cs_"))o.visible=false;
+      if(o.isBone||o.type==="Bone"||o.name.includes("_")){
+        bones[o.name]=o;
+        baseRot[o.name]=o.quaternion.clone();
+        basePos[o.name]=o.position.clone();
+      }
+      if(o.isMesh){
+        o.frustumCulled=false;
+        [].concat(o.material).forEach(x=>{if(x.emissive)doomMats.push(x)});
+      }
+    });
+    doom.add(m);model=m;
+  },e=>console.error("Erro no modelo do Doom",e));
+}
+
+const barBg=new THREE.Mesh(new THREE.PlaneGeometry(2,0.14),new THREE.MeshBasicMaterial({color:0x222222}));
+barBg.position.set(0,3.7,0);doom.add(barBg);
+const fg=new THREE.PlaneGeometry(2,0.14);fg.translate(1,0,0);
+const bar=new THREE.Mesh(fg,new THREE.MeshBasicMaterial({color:0x2ecc71}));
+bar.position.set(-1,3.7,0.01);doom.add(bar);
+
+// Mãos
+const ctl=[0,1].map(i=>{
+  const c=renderer.xr.getController(i);
+  const glove=new THREE.Mesh(new THREE.SphereGeometry(0.06,16,12),new THREE.MeshStandardMaterial({color:0xe23636}));
+  c.add(glove);scene.add(c);
+  c.userData={prev:V(0,0,0),speed:0,pos:V(0,0,0)};
+  c.addEventListener("selectstart",()=>{if(over)reset();else shoot(c.getWorldPosition(V(0,0,0)),V(0,0,-1).transformDirection(c.matrixWorld))});
+  return c;
+});
+
+// HUD preso à cabeça
+const hc=document.createElement("canvas");hc.width=512;hc.height=128;
+const hctx=hc.getContext("2d"),htex=new THREE.CanvasTexture(hc);
+const hud=new THREE.Mesh(new THREE.PlaneGeometry(0.5,0.125),new THREE.MeshBasicMaterial({map:htex,transparent:true,depthTest:false}));
+hud.position.set(0,-0.3,-0.9);hud.renderOrder=99;camera.add(hud);
+function drawHud(msg){
+  hctx.clearRect(0,0,512,128);hctx.fillStyle="rgba(15,25,45,.75)";hctx.fillRect(0,0,512,128);
+  hctx.textAlign="center";hctx.fillStyle="#ff4d4d";hctx.font="bold 46px Trebuchet MS,Verdana,sans-serif";
+  hctx.fillText("♥".repeat(Math.max(hp,0))+"♡".repeat(Math.max(5-hp,0)),256,52);
+  hctx.fillStyle="#ffffff";hctx.font="26px Trebuchet MS,Verdana,sans-serif";
+  hctx.fillText(msg||"Devolva as bolas verdes para o Doom",256,100);htex.needsUpdate=true;
+}
+
+// Estado
+let hp=5,dhp=100,over=false,running=false,cd=2,wind=0,flash=0,t=0;
+const orbs=[],webs=[];
+function reset(){hp=5;dhp=100;over=false;orbs.splice(0).forEach(o=>scene.remove(o));cd=2;wind=0;bar.scale.x=1;drawHud()}
+function chest(){return doom.position.clone().add(V(0,2.3,0.8))}
+function head(){return camera.getWorldPosition(V(0,0,0))}
+function spawn(off){
+  const o=new THREE.Mesh(new THREE.SphereGeometry(0.2,16,12),new THREE.MeshBasicMaterial({color:0x44ff77}));
+  const h=new THREE.Mesh(new THREE.SphereGeometry(0.32,16,12),new THREE.MeshBasicMaterial({color:0x2ecc71,transparent:true,opacity:.35}));
+  o.add(h);o.position.copy(chest()).add(V(off,0,0));
+  const sp=dhp<=50?6.5:4.5,tg=head().add(V(off*.4,0,0));
+  o.userData={vel:tg.sub(o.position).normalize().multiplyScalar(sp),back:false,age:0};
+  scene.add(o);orbs.push(o);
+}
+function reflect(o){o.userData.back=true;o.userData.vel=chest().sub(o.position).normalize().multiplyScalar(10)}
+function webLine(a,b){
+  const d=a.distanceTo(b),m=new THREE.Mesh(new THREE.CylinderGeometry(0.012,0.012,1,6),new THREE.MeshBasicMaterial({color:0xffffff}));
+  m.position.copy(a).lerp(b,.5);m.scale.y=d;m.quaternion.setFromUnitVectors(V(0,1,0),b.clone().sub(a).normalize());
+  scene.add(m);webs.push({m,life:.15});
+}
+function shoot(origin,dir){
+  let end=origin.clone().add(dir.clone().multiplyScalar(12));
+  for(const o of orbs){
+    if(o.userData.back)continue;
+    const v=o.position.clone().sub(origin),tt=v.dot(dir);
+    if(tt>0&&v.sub(dir.clone().multiplyScalar(tt)).length()<0.5){reflect(o);end=o.position.clone();break}
+  }
+  webLine(origin,end);
+}
+renderer.domElement.addEventListener("pointerdown",e=>{
+  if(!running||renderer.xr.isPresenting)return;
+  if(over){reset();return}
+  const r=new THREE.Raycaster();r.setFromCamera({x:e.clientX/innerWidth*2-1,y:-(e.clientY/innerHeight)*2+1},camera);
+  shoot(r.ray.origin.clone().add(V(0.2,-0.3,0)),r.ray.direction.clone());
+});
+
+function hitDoom(){
+  dhp-=10;flash=.25;bar.scale.x=Math.max(dhp,0)/100;
+  if(dhp<=0){over=true;drawHud("Doom derrotado! Gatilho para jogar de novo")}
+}
+
+function animateDoomWalk(time,isWalking,isJumping,isCasting){
+  if(!model)return;
+  const spd=isWalking?6.5:2.2;
+  const amp=isWalking?1:0.15;
+  const w=Math.sin(time*spd)*amp;
+  const w2=Math.cos(time*spd)*amp;
+
+  // Quadril / tronco
+  poseBone("root.x_139",0,w*0.08,w*0.04,Math.abs(w2)*0.04);
+  poseBone("spine_01.x_191",0.04,-w*0.06,0);
+  poseBone("spine_02.x_193",0.03,-w*0.05,0);
+  poseBone("spine_03.x_246",0,-w*0.04,0);
+  poseBone("neck.x_198",-0.05,w*0.05,0);
+  poseBone("head.x_251",0,w*0.04,0);
+
+  // Pernas (coxa, canela e pé)
+  const lLeg=isJumping?-0.55:w*0.45;
+  const rLeg=isJumping?0.35:-w*0.45;
+  const lKnee=isJumping?0.9:Math.max(0,-w2)*0.65;
+  const rKnee=isJumping?0.45:Math.max(0,w2)*0.65;
+
+  poseBone("thigh_twist.l_160",lLeg,0,0);
+  poseBone("leg_stretch.l_255",lKnee,0,0);
+  poseBone("foot.l_146",-lLeg*0.4-lKnee*0.4,0,0);
+
+  poseBone("thigh_twist.r_186",rLeg,0,0);
+  poseBone("leg_stretch.r_257",rKnee,0,0);
+  poseBone("foot.r_172",-rLeg*0.4-rKnee*0.4,0,0);
+
+  // Braços (sai da T-pose baixando os ombros e balançando oposto às pernas)
+  const armDrop=1.18;
+  if(isCasting){
+    poseBone("shoulder.l_222",0,0,-0.45);
+    poseBone("arm_stretch.l_260",-0.9,0,-0.3);
+    poseBone("forearm_stretch.l_263",-0.5,0,0);
+    poseBone("shoulder.r_205",0,0,0.45);
+    poseBone("arm_stretch.r_261",-0.9,0,0.3);
+    poseBone("forearm_stretch.r_265",-0.5,0,0);
+  }else{
+    poseBone("shoulder.l_222",0,0,-0.12);
+    poseBone("arm_stretch.l_260",-w*0.42,0,-armDrop);
+    poseBone("forearm_stretch.l_263",-0.28-Math.max(0,-w)*0.25,0,0);
+
+    poseBone("shoulder.r_205",0,0,0.12);
+    poseBone("arm_stretch.r_261",w*0.42,0,armDrop);
+    poseBone("forearm_stretch.r_265",-0.28-Math.max(0,w)*0.25,0,0);
+  }
+}
+
+function loop(){
+  const dt=Math.min(clock.getDelta(),.05);t+=dt;
+  ctl.forEach(c=>{const p=c.getWorldPosition(V(0,0,0)),u=c.userData;u.speed=u.prev.distanceTo(p)/Math.max(dt,.001);u.prev.copy(p);u.pos.copy(p)});
+  if(running&&!over){
+    cd-=dt;
+    if(cd<=0&&wind<=0&&D.state==="walk"){wind=.6}
+    if(wind>0){wind-=dt;glow.intensity=2.4;if(wind<=0){spawn(0);if(dhp<=50&&Math.random()<.4)spawn(.7);cd=dhp<=50?1.5:2.6;glow.intensity=1.2}}
+    const hd=head();
+    for(let i=orbs.length-1;i>=0;i--){
+      const o=orbs[i],u=o.userData;u.age+=dt;if(u.back)u.vel=chest().sub(o.position).normalize().multiplyScalar(10);
+      o.position.addScaledVector(u.vel,dt);o.scale.setScalar(1+Math.sin(t*12)*.08);
+      let rm=u.age>12;
+      if(!u.back){
+        ctl.forEach(c=>{if(c.userData.speed>1.3&&o.position.distanceTo(c.userData.pos)<0.45&&!u.back)reflect(o)});
+        if(!u.back&&o.position.distanceTo(hd)<0.35){hp--;rm=true;if(hp<=0){over=true;drawHud("Você caiu! Gatilho para tentar de novo")}else drawHud()}
+      }else if(o.position.distanceTo(chest())<1.1){rm=true;hitDoom()}
+      if(rm){scene.remove(o);orbs.splice(i,1)}
+    }
+  }
+  if(running&&!over){
+    D.walkT-=dt;
+    if(D.state==="walk"){
+      if(wind<=0){D.ox+=D.dir*1.3*dt;if(Math.abs(D.ox)>2.4){D.dir*=-1;D.ox=Math.sign(D.ox)*2.4}}
+      const rt=roofTop(D.roof);doom.position.set(rt.x+D.ox,rt.y,rt.z);
+      if(D.walkT<=0&&wind<=0){const o=D.roof===1?[0,2]:[1];D.to=o[Math.floor(Math.random()*o.length)];D.from=doom.position.clone();D.state="jump";D.jt=0}
+    }else{
+      D.jt+=dt/1.1;const k=Math.min(D.jt,1),a=D.from,b=roofTop(D.to);
+      doom.position.set(a.x+(b.x-a.x)*k,a.y+(b.y-a.y)*k+Math.sin(k*Math.PI)*3.5,a.z+(b.z-a.z)*k);
+      if(D.jt>=1){D.state="walk";D.roof=D.to;D.ox=0;D.walkT=dhp<=50?4:6.5;cd=.8}
+    }
+  }
+  glow.position.copy(doom.position).add(V(0,3,1.5));
+  if(model){
+    // Vira levemente para o lado que está caminhando
+    const targetRot=DOOM_ROT+(D.state==="walk"&&wind<=0?D.dir*0.35:0);
+    model.rotation.y+=(targetRot-model.rotation.y)*0.1;
+    animateDoomWalk(t,running&&!over&&D.state==="walk"&&wind<=0,D.state==="jump",wind>0);
+  }
+  if(flash>0){flash-=dt}
+  doomMats.forEach(m=>m.emissive.setRGB(flash>0?.8:0,0,0));
+  for(let i=webs.length-1;i>=0;i--){webs[i].life-=dt;if(webs[i].life<=0){scene.remove(webs[i].m);webs.splice(i,1)}}
+  if(!renderer.xr.isPresenting)camera.lookAt(doom.position.x*.7,2.4,doom.position.z);
+  renderer.render(scene,camera);
+}
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(loop);
+drawHud();
+
+function start(){$("menu").hidden=true;running=true;reset()}
+$("bPC").onclick=start;
+if(navigator.xr){navigator.xr.isSessionSupported("immersive-vr").then(ok=>{
+  if(!ok)return;const b=$("bVR");b.hidden=false;
+  b.onclick=async()=>{
+    const s=await navigator.xr.requestSession("immersive-vr",{optionalFeatures:["local-floor"]});
+    s.addEventListener("end",()=>{running=false;$("menu").hidden=false});
+    await renderer.xr.setSession(s);start();
+  };
+}).catch(()=>{})}
+</script>
+</body>
+</html>
